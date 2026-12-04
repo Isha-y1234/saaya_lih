@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
@@ -70,7 +71,7 @@ private fun captureTime(): String =
         timeZone = TimeZone.getTimeZone("UTC")
     }.format(Date())
 
-private fun displayTime(value: String): String {
+internal fun displayTime(value: String): String {
     val input = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
     val date = runCatching { input.parse(value.take(19)) }.getOrNull() ?: return value
     return java.text.DateFormat.getDateTimeInstance().format(date)
@@ -95,7 +96,9 @@ fun ActivityScreen(
     onChatClick: () -> Unit
 ) {
     val context = LocalContext.current
-    val repository = remember(context, userId, api) { ActivityEvidenceRepository(context, userId, api) }
+    // Retrofit dynamic proxies do not provide identity-based equals; never use them as Compose keys.
+    val apiIdentity = System.identityHashCode(api)
+    val repository = remember(context, userId, apiIdentity) { ActivityEvidenceRepository(context, userId, api) }
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val audioStop = remember(userId) { AtomicBoolean(false) }
@@ -111,16 +114,10 @@ fun ActivityScreen(
     var reportId by rememberSaveable(userId) { mutableStateOf<String?>(null) }
     var exportId by rememberSaveable(userId) { mutableStateOf<String?>(null) }
     var consent by rememberSaveable(userId, selectedId) { mutableStateOf(false) }
-    var provider by rememberSaveable(userId, selectedId) { mutableStateOf("cloudflare") }
+    var provider by rememberSaveable(userId, selectedId) { mutableStateOf<String?>(null) }
     var availableProvider by remember(userId, selectedId) { mutableStateOf<String?>(null) }
-    LaunchedEffect(selectedId, api) {
-        if (selectedId != null) {
-            try { availableProvider = api.config().synthesisProvider }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { availableProvider = null }
-            if (provider != "cloudflare" && provider != availableProvider) consent = false
-        }
-    }
+    var providerConfigError by remember(userId, selectedId) { mutableStateOf<String?>(null) }
+    var providerConfigRetry by remember(userId, selectedId) { mutableStateOf(0) }
     var preview by remember(userId, selectedId) { mutableStateOf<File?>(null) }
     var archiveTarget by remember { mutableStateOf<ActivityItem?>(null) }
     var selectedLocal by remember(userId) { mutableStateOf<ActivityCapture?>(null) }
@@ -129,12 +126,34 @@ fun ActivityScreen(
     var draftId by rememberSaveable(userId) { mutableStateOf<String?>(null) }
     var draftKind by rememberSaveable(userId) { mutableStateOf("note") }
     var draftTime by rememberSaveable(userId) { mutableStateOf("") }
+    var composerId by rememberSaveable(userId) { mutableStateOf<String?>(null) }
+    var composerTime by rememberSaveable(userId) { mutableStateOf("") }
+    var composerSaveMessage by remember(userId) { mutableStateOf("Saved on this phone") }
     var draftOpen by rememberSaveable(userId) { mutableStateOf(false) }
     var details by rememberSaveable(userId) { mutableStateOf("") }
     var latitude by rememberSaveable(userId) { mutableStateOf<Double?>(null) }
     var longitude by rememberSaveable(userId) { mutableStateOf<Double?>(null) }
     var analysisProgress by remember { mutableStateOf<String?>(null) }
 
+    val analysisTargetId = selectedId ?: composerId.takeIf { draftOpen }
+    LaunchedEffect(analysisTargetId, apiIdentity, providerConfigRetry) {
+        provider = null
+        availableProvider = null
+        providerConfigError = null
+        consent = false
+        if (analysisTargetId != null) {
+            try {
+                val configured = api.config().synthesisProvider
+                check(configured == "adaption")
+                availableProvider = configured
+                provider = configured
+            }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                providerConfigError = "Adaption analysis is unavailable or its settings could not be loaded. Retry to reconnect; your evidence is saved."
+            }
+        }
+    }
     val callSosContact = rememberSosCallAction(phoneNumber = userProfile.sosContactNumber, onError = { status = it })
 
     suspend fun refresh(before: String? = null) {
@@ -172,9 +191,11 @@ fun ActivityScreen(
         draftId = id
         draftKind = kind
         draftTime = captureTime()
-        details = ""
-        latitude = null
-        longitude = null
+        if (composerId == null) {
+            details = ""
+            latitude = null
+            longitude = null
+        }
         return id
     }
 
@@ -232,7 +253,9 @@ fun ActivityScreen(
                             }
                         }
                     }
-                    repository.save(ActivityCapture(id, kind, draftTime, fileSize = destination.length()))
+                    val capture = ActivityCapture(id, kind, draftTime, fileSize = destination.length())
+                    val root = composerId
+                    if (root != null) repository.attach(root, capture) else repository.save(capture)
                     pending = repository.pending()
                     draftOpen = true
                 } catch (error: Exception) {
@@ -282,6 +305,7 @@ fun ActivityScreen(
     fun recordAudio() {
         val id = newDraft("audio")
         val capturedAt = draftTime
+        val root = composerId
         val file = repository.media(id, "audio")
         audioStop.set(false)
         recording = true
@@ -289,7 +313,8 @@ fun ActivityScreen(
             try {
                 NativeWavRecorder().record(file, audioStop)
                 check(file.length() > 44)
-                repository.save(ActivityCapture(id, "audio", capturedAt, fileSize = file.length()))
+                val capture = ActivityCapture(id, "audio", capturedAt, fileSize = file.length())
+                if (root != null) repository.attach(root, capture) else repository.save(capture)
                 pending = repository.pending()
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) draftOpen = true
             } catch (cancelled: CancellationException) {
@@ -309,7 +334,7 @@ fun ActivityScreen(
 
     fun requestLocation() {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
-        val id = draftId
+        val id = composerId ?: draftId
         val client = LocationServices.getFusedLocationProviderClient(context)
         runCatching {
             val precise = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -317,7 +342,7 @@ fun ActivityScreen(
                 else com.google.android.gms.location.Priority.PRIORITY_BALANCED_POWER_ACCURACY
             client.getCurrentLocation(priority, null)
                 .addOnSuccessListener { location: Location? ->
-                    if (draftId == id && draftOpen) {
+                    if ((composerId ?: draftId) == id && draftOpen) {
                         latitude = location?.latitude
                         longitude = location?.longitude
                         if (location == null) status = "Location unavailable. You can save without it."
@@ -337,6 +362,43 @@ fun ActivityScreen(
         onDispose { audioStop.set(true); lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(repository) { refresh() }
+
+    fun composerCapture() = ActivityCapture(requireNotNull(composerId), "note", composerTime, details, latitude, longitude)
+
+    fun beginEvidence(kind: String) {
+        if (saving || recording) return
+        val id = UUID.randomUUID().toString()
+        composerId = id
+        composerTime = captureTime()
+        draftKind = kind
+        details = ""
+        latitude = null
+        longitude = null
+        composerSaveMessage = "Saving draft…"
+        perform("Could not create the evidence draft.") {
+            repository.saveComposer(composerCapture())
+            pending = repository.pending()
+            composerSaveMessage = "Saved on this phone"
+            draftOpen = true
+        }
+    }
+
+    val composerEntry = pending.firstOrNull { it.capture.requestId == composerId }
+    val composerNoteEditable = composerEntry?.analysis == null ||
+        composerEntry.analysis?.state == "PAUSED" && composerEntry.analysis.report == null
+    LaunchedEffect(composerId, draftOpen, details, latitude, longitude, saving, recording) {
+        if (composerId != null && draftOpen && !saving && !recording && composerNoteEditable) {
+            composerSaveMessage = "Saving draft…"
+            delay(400)
+            try {
+                repository.saveComposer(composerCapture())
+                pending = repository.pending()
+                composerSaveMessage = "Saved on this phone"
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { composerSaveMessage = "Could not save changes. Keep this draft open and retry." }
+        }
+    }
+    LaunchedEffect(composerId, composerEntry?.attachments?.size) { consent = false }
 
     fun saveDraft() {
         val id = draftId ?: return
@@ -404,7 +466,7 @@ fun ActivityScreen(
                     )
                     Spacer(Modifier.height(5.dp))
                     Text(
-                        text = "Capture what you notice. Keep a record of what happened.",
+                        text = "One place for your notes, recordings and the details that matter.",
                         fontSize = 11.sp,
                         color = SaayaTextSecondary
                     )
@@ -412,7 +474,7 @@ fun ActivityScreen(
 
                 item {
                     Text(
-                        text = "RECORD",
+                        text = "START WITH",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = SaayaBlack
@@ -425,12 +487,12 @@ fun ActivityScreen(
                         EvidenceCard(
                             modifier = Modifier.weight(1f),
                             icon = Icons.Outlined.CameraAlt,
-                            title = "Camera",
+                            title = "Photo",
                             description = "Take a photo",
                             iconColor = Color(0xFF4F7197),
                             iconBackground = Color(0xFFEAF0F6),
                             onClick = {
-                                openCamera("photo")
+                                beginEvidence("photo")
                             }
                         )
                         EvidenceCard(
@@ -441,7 +503,7 @@ fun ActivityScreen(
                             iconColor = Color(0xFF77628E),
                             iconBackground = Color(0xFFF0ECF5),
                             onClick = {
-                                openCamera("video")
+                                beginEvidence("video")
                             }
                         )
                     }
@@ -459,12 +521,7 @@ fun ActivityScreen(
                             description = if (recording) "Tap to stop recording" else "Record sound",
                             iconColor = Color(0xFF9A7447),
                             iconBackground = Color(0xFFF6F0E7),
-                            onClick = {
-                                if (saving) return@EvidenceCard
-                                if (recording) audioStop.set(true)
-                                else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) recordAudio()
-                                else mic.launch(Manifest.permission.RECORD_AUDIO)
-                            }
+                            onClick = { beginEvidence("audio") }
                         )
                         EvidenceCard(
                             modifier = Modifier.weight(1f),
@@ -473,12 +530,7 @@ fun ActivityScreen(
                             description = "Write details",
                             iconColor = Color(0xFF4F8078),
                             iconBackground = Color(0xFFEAF2F0),
-                            onClick = {
-                                if (!saving && !recording) {
-                                    newDraft("note")
-                                    draftOpen = true
-                                }
-                            }
+                            onClick = { beginEvidence("note") }
                         )
                     }
                 }
@@ -503,14 +555,14 @@ fun ActivityScreen(
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(
-                                    text = "Details are added after capture",
+                                    text = "Build a record, at your own pace",
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = SaayaBlack
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = "Capture time is saved. Location is optional.",
+                                    text = "Drafts save on this phone. Add media when you’re ready.",
                                     fontSize = 9.sp,
                                     color = SaayaTextSecondary
                                 )
@@ -539,14 +591,26 @@ fun ActivityScreen(
                 items(pending.filter { !it.queued }, key = { it.capture.requestId }) { entry ->
                     val capture = entry.capture
                     ActivityRecordCard(
-                        record = activityRecord(capture.kind, capture.details, capture.capturedAt, capture.latitude, "Draft · finish details"),
-                        onClick = { selectedLocal = capture }
+                        record = activityRecord(if (entry.attachments.isNullOrEmpty()) capture.kind else "evidence",
+                            capture.details.ifBlank { entry.attachments?.let { "${it.size} attachment(s)" }.orEmpty() },
+                            capture.capturedAt, capture.latitude, "Draft · saved on this phone"),
+                        onClick = {
+                            if (capture.kind == "note") {
+                                composerId = capture.requestId
+                                composerTime = capture.capturedAt
+                                details = capture.details
+                                latitude = capture.latitude
+                                longitude = capture.longitude
+                                draftOpen = true
+                            } else selectedLocal = capture
+                        }
                     )
                 }
                 items(saved, key = { it.id }) { item ->
                     Column {
                         ActivityRecordCard(
-                            record = activityRecord(item.kind, item.details, item.capturedAt, item.latitude,
+                            record = activityRecord(if (item.attachments.isNullOrEmpty()) item.kind else "evidence",
+                                item.details.ifBlank { item.attachments?.let { "${it.size} attachment(s)" }.orEmpty() }, item.capturedAt, item.latitude,
                                 if (item.id == item.requestId) "Saved on phone" else "Previously uploaded"),
                             onClick = { selectedId = item.id }
                         )
@@ -612,7 +676,66 @@ fun ActivityScreen(
         }
     }
 
-    if (draftOpen) AlertDialog(
+    if (draftOpen && composerId != null) EvidenceComposer(
+        note = details, attachments = composerEntry?.attachments.orEmpty(), saveMessage = composerSaveMessage,
+        editable = composerEntry?.analysis == null, noteEditable = composerNoteEditable, busy = saving, recording = recording,
+        consent = consent, ready = provider == "adaption" && availableProvider == "adaption" && composerEntry?.analysis?.state != "UNCERTAIN",
+        error = providerConfigError ?: composerEntry?.analysis?.reason ?: status,
+        progress = analysisProgress, hasLocation = latitude != null,
+        onNote = { details = it }, onConsent = { consent = it },
+        onPhoto = { openCamera("photo") }, onVideo = { openCamera("video") },
+        onAudio = {
+            if (recording) audioStop.set(true)
+            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) recordAudio()
+            else mic.launch(Manifest.permission.RECORD_AUDIO)
+        },
+        onPreview = { localPreview = it },
+        onRemove = { capture -> perform("Could not remove this attachment.") {
+            repository.removeAttachment(requireNotNull(composerId), capture)
+            pending = repository.pending()
+        } },
+        onLocation = {
+            if (latitude != null) { latitude = null; longitude = null }
+            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) requestLocation()
+            else locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+        },
+        onRetry = { providerConfigRetry++ },
+        onClose = {
+            if (saving) draftOpen = false
+            else perform("Could not save the draft. Please keep it open and retry.") {
+                if (composerEntry?.analysis == null && details.isBlank() && composerEntry?.attachments.isNullOrEmpty())
+                    repository.discard(composerCapture())
+                else repository.saveComposer(composerCapture())
+                pending = repository.pending()
+                draftOpen = false
+            }
+        },
+        onGenerate = {
+            consent = false
+            perform("Could not generate the report. Your evidence is saved.") {
+                try {
+                    repository.saveComposer(composerCapture())
+                    val item = repository.pending().first { it.capture.requestId == composerId }.item()
+                    analysisProgress = "Preparing your evidence…"
+                    var finished = item
+                    repository.analyze(item, "adaption", { analysisProgress = it }) { updated ->
+                        finished = updated
+                        pending = repository.pending()
+                    }
+                    if (finished.analysis?.report != null && finished.analysis?.state in setOf("COMPLETE", "PARTIAL")) {
+                        repository.publish(item.id)
+                        pending = repository.pending()
+                        if (draftOpen && composerId == item.id) {
+                            draftOpen = false
+                            reportId = item.id
+                        } else status = "Your report is ready in Activity."
+                    }
+                } finally { analysisProgress = null }
+            }
+        }
+    )
+
+    if (draftOpen && composerId == null) AlertDialog(
             onDismissRequest = { if (!saving) draftOpen = false },
         title = { Text(if (draftKind == "note") "Note" else "Capture details") },
         text = {
@@ -641,7 +764,7 @@ fun ActivityScreen(
         val job = item.analysis
         AlertDialog(
             onDismissRequest = { if (!saving) selectedId = null },
-            title = { Text(item.kind.replaceFirstChar { it.titlecase() }) },
+            title = { Text(if (item.attachments.isNullOrEmpty()) item.kind.replaceFirstChar { it.titlecase() } else "Evidence") },
             text = {
                 Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(displayTime(item.capturedAt))
@@ -653,6 +776,11 @@ fun ActivityScreen(
                         }
                         preview?.let { ActivityPreview(it, item.kind) }
                     }
+                    item.attachments.orEmpty().forEachIndexed { index, capture ->
+                        Text("${capture.kind.replaceFirstChar { it.titlecase() }} ${index + 1} · ${displayTime(capture.capturedAt)}",
+                            style = MaterialTheme.typography.bodySmall)
+                        TextButton(enabled = !saving, onClick = { localPreview = capture }) { Text("Preview attachment ${index + 1}") }
+                    }
                     Text(analysisStatus(job?.state), style = MaterialTheme.typography.titleMedium)
                     job?.reason?.let { Text(it) }
                     job?.stages?.filter { it.status != "ok" }?.forEach { it.reason?.let { reason -> Text(reason) } }
@@ -660,34 +788,27 @@ fun ActivityScreen(
                         TextButton(enabled = !saving, onClick = { selectedId = null; reportId = item.id }) { Text("View AI Report") }
                         TextButton(enabled = !saving, onClick = { downloadReport(item) }) { Text("Download AI Report") }
                     }
-                    val alternative = availableProvider?.takeIf { it == "adaption" || it == "checkpoint" }
-                    val providerAvailable = provider == "cloudflare" || provider == alternative
-                    if (job?.state != "UNCERTAIN" && (job?.state !in setOf("COMPLETE", "PARTIAL") ||
-                        alternative != null || !providerAvailable)) {
-                        if (alternative != null || !providerAvailable) TextButton(enabled = !saving, onClick = {
-                            provider = if (provider == "cloudflare") requireNotNull(alternative) else "cloudflare"
-                            consent = false
-                        }) { Text(when {
-                            provider != "cloudflare" -> "Use Cloudflare synthesis"
-                            alternative == "checkpoint" -> "Use trained SAAYA model"
-                            else -> "Use Adaption hosted synthesis"
-                        }) }
+                    val providerAvailable = availableProvider == "adaption" && provider == "adaption"
+                    providerConfigError?.let { error ->
+                        Text(error)
+                        TextButton(enabled = !saving, onClick = { providerConfigRetry++ }) { Text("Retry connection") }
+                    }
+                    if (availableProvider == null && providerConfigError == null) Text("Connecting to evidence analysis…")
+                    if (job?.state != "UNCERTAIN") {
                         Row {
                             Checkbox(checked = consent, onCheckedChange = { consent = it }, enabled = !saving && providerAvailable)
-                            Text(when (provider) {
-                                "adaption" -> "Allow Cloudflare media analysis and Adaption Labs text synthesis. Originals stay on this phone."
-                                "checkpoint" -> "Allow Cloudflare media analysis and text synthesis by the configured SAAYA checkpoint."
-                                else -> "Allow Cloudflare to analyse selected media and descriptions. Originals stay on this phone."
-                            })
+                            Text(if (item.kind == "note") "Allow Adaption AI to analyse this note as reported evidence."
+                                else "Allow Cloudflare to extract observations or speech and Adaption AI to prepare a source-grounded report. Originals stay on this phone.")
                         }
-                        if (!providerAvailable) Text("The selected synthesis provider is unavailable.")
+
                         TextButton(enabled = providerAvailable && consent && !saving && !(job?.state == "FAILED" && job.attempt >= 2), onClick = {
+                            val selectedProvider = "adaption"
                             consent = false
                             perform(if (item.kind == "audio") "Audio analysis could not start. Verify Cloudflare WAV support and retry."
                                 else "Could not advance analysis. Refresh and retry.") {
                                 try {
                                     analysisProgress = "Preparing evidence…"
-                                    repository.analyze(item, provider, { analysisProgress = it }) { updated ->
+                                    repository.analyze(item, selectedProvider, { analysisProgress = it }) { updated ->
                                         pending = repository.pending()
                                         selectedId = updated.id
                                     }
@@ -711,19 +832,17 @@ fun ActivityScreen(
         )
     }
     saved.firstOrNull { it.id == reportId && it.analysis.hasActivityReport() }?.let { item ->
-        AlertDialog(onDismissRequest = { if (!saving) reportId = null }, title = { Text("AI report") },
+        AlertDialog(onDismissRequest = { if (!saving) reportId = null }, title = { Text("Evidence report") },
+            modifier = Modifier.fillMaxWidth(.94f), properties = DialogProperties(usePlatformDefaultWidth = false),
             text = {
                 SelectionContainer {
-                    Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                    Column(Modifier.heightIn(max = 600.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ActivityAiReport.content(item).forEach { paragraph ->
-                            Text(paragraph.text, style = if (paragraph.title) MaterialTheme.typography.titleSmall
-                                else MaterialTheme.typography.bodyMedium)
-                        }
+                        ActivityReportView(item)
                     }
                 }
             },
-            confirmButton = { TextButton(enabled = !saving, onClick = { downloadReport(item) }) { Text("Download AI Report") } },
+            confirmButton = { Button(enabled = !saving, onClick = { downloadReport(item) }) { Text("Download PDF") } },
             dismissButton = { TextButton(enabled = !saving, onClick = { reportId = null }) { Text("Close") } })
     }
     archiveTarget?.let { item ->
@@ -758,6 +877,7 @@ fun ActivityScreen(
                     }) { Text("Preview") }
                     TextButton(onClick = {
                         selectedLocal = null
+                        composerId = null
                         draftId = capture.requestId
                         draftKind = capture.kind
                         draftTime = capture.capturedAt
@@ -817,19 +937,19 @@ private fun EvidenceCard(
 ) {
     Surface(
         onClick = onClick,
-        modifier = modifier.height(145.dp),
-        shape = RoundedCornerShape(20.dp),
-        color = SaayaWhite,
-        border = BorderStroke(1.dp, SaayaBorder),
-        shadowElevation = 4.dp
+        modifier = modifier.height(118.dp),
+        shape = RoundedCornerShape(24.dp),
+        color = iconBackground.copy(alpha = .65f),
+        border = null,
+        shadowElevation = 0.dp
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Surface(
-                modifier = Modifier.size(48.dp),
-                shape = RoundedCornerShape(15.dp),
+                modifier = Modifier.size(36.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = iconBackground
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -837,21 +957,21 @@ private fun EvidenceCard(
                         imageVector = icon,
                         contentDescription = title,
                         tint = iconColor,
-                        modifier = Modifier.size(25.dp)
+                        modifier = Modifier.size(21.dp)
                     )
                 }
             }
             Column {
                 Text(
                     text = title,
-                    fontSize = 13.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                     color = SaayaBlack
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = description,
-                    fontSize = 9.sp,
+                    fontSize = 11.sp,
                     color = SaayaTextSecondary
                 )
             }

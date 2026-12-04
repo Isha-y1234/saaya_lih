@@ -49,3 +49,35 @@ def load_settings() -> Settings:
                     livekit_url=os.getenv("LIVEKIT_URL", "").strip(),
                     livekit_api_key=os.getenv("LIVEKIT_API_KEY", "").strip(),
                     livekit_api_secret=os.getenv("LIVEKIT_API_SECRET", "").strip())
+
+
+@dataclass(frozen=True)
+class AdaptionSettings:
+    api_key: str = field(repr=False)
+    api_url: str = "https://api.prod.adaptionlabs.ai/api/v1/responses"
+    model_id: str = "stack/gemma-4-26b-a4b-it-1"
+    dataset_id: str = "9ee92f37-0575-4e0d-9b33-93dc7e530446"
+    enabled: bool = True
+    rag_enabled: bool = True
+    timeout_seconds: float = 60
+
+
+def adaption_settings() -> AdaptionSettings:
+    # load_settings() loads .env at application startup; do not override process settings.
+    timeout = float(os.getenv("ADAPTION_TIMEOUT_SECONDS", "60"))
+    if not 1 <= timeout <= 65:
+        raise ValueError("ADAPTION_TIMEOUT_SECONDS must be between 1 and 65")
+    settings = AdaptionSettings(
+        api_key=os.getenv("ADAPTION_API_KEY", "").strip(),
+        api_url=os.getenv("ADAPTION_API_URL", AdaptionSettings.api_url).strip(),
+        model_id=os.getenv("ADAPTION_MODEL_ID", AdaptionSettings.model_id).strip(),
+        dataset_id=os.getenv("ADAPTION_DATASET_ID", AdaptionSettings.dataset_id).strip(),
+        enabled=os.getenv("ADAPTION_ENABLED", "true").lower() == "true",
+        rag_enabled=os.getenv("ADAPTION_RAG_ENABLED", "true").lower() == "true",
+        timeout_seconds=timeout)
+    # Prevent accidentally forwarding credentials to an obsolete or arbitrary endpoint.
+    if settings.api_url != AdaptionSettings.api_url:
+        raise ValueError("Unsupported Adaption endpoint")
+    if settings.model_id != AdaptionSettings.model_id or settings.dataset_id != AdaptionSettings.dataset_id:
+        raise ValueError("Unverified Adaption stack or dataset")
+    return settings

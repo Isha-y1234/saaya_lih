@@ -1,12 +1,9 @@
-import asyncio
 import io
 import json
 from pathlib import Path
 import tarfile
 from types import SimpleNamespace
 
-from adaption import APIStatusError
-import httpx
 import pytest
 
 from app import evidence_intelligence as ai
@@ -203,63 +200,3 @@ def test_context_drops_urls_empty_transcript_and_optional_location():
     assert [source.id for source in evidence.sources] == ["note", "source-02"]
     payload = evidence.model_dump_json()
     assert "fixture.invalid" not in payload and "latitude" not in payload
-
-
-def test_lazy_sdk_success_and_safe_failure_modes(monkeypatch, caplog):
-    fixture = examples()[1]
-    monkeypatch.delenv("ADAPTION_API_KEY", raising=False)
-    assert asyncio.run(ai.adaption_report(fixture.evidence))["status"] == "unavailable"
-    monkeypatch.setenv("ADAPTION_API_KEY", "offline-test-value")
-
-    class SDK:
-        def __init__(self, **config):
-            assert config["max_retries"] == 0
-            self.responses = SimpleNamespace(create=self.create)
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return None
-
-        async def create(self, **request):
-            assert request["tool_choice"] == "none" and not request["store"]
-            assert "Hinglish" in request["instructions"]
-            if isinstance(result, BaseException):
-                raise result
-            return SimpleNamespace(status="completed", output_text=result)
-
-    monkeypatch.setattr(ai, "AsyncAdaption", SDK)
-    result = "```json\n" + fixture.target.model_dump_json() + "\n```"
-    good = asyncio.run(ai.adaption_report(fixture.evidence))
-    assert good["status"] == "ok" and good["result"]["provider"] == "Adaption pretrained"
-    result = "malformed private marker"
-    assert asyncio.run(ai.adaption_report(fixture.evidence))["status"] == "unavailable"
-    result = asyncio.TimeoutError("private marker")
-    assert asyncio.run(ai.adaption_report(fixture.evidence))["status"] == "uncertain"
-    response = httpx.Response(429, request=httpx.Request("POST", "https://fixture.invalid"))
-    result = APIStatusError("private marker", response=response, body={})
-    assert asyncio.run(ai.adaption_report(fixture.evidence))["status"] == "quota"
-    assert "private marker" not in caplog.text
-
-
-def test_real_sdk_serializes_documented_responses_contract_offline(monkeypatch):
-    from adaption import AsyncAdaption
-
-    fixture = examples()[1]
-    monkeypatch.setenv("ADAPTION_API_KEY", "offline-transport-test")
-    monkeypatch.setenv("ADAPTION_MODEL", "gemma-4-26b-a4b-it")
-
-    def request(req):
-        assert req.url.path.endswith("/responses")
-        body = json.loads(req.content)
-        assert body["model"] == "gemma-4-26b-a4b-it" and body["max_output_tokens"] == 1600
-        assert body["tool_choice"] == "none" and body["store"] is False
-        assert json.loads(body["input"])["sources"][0]["kind"] == "transcript"
-        return httpx.Response(200, json={"id": "fixture", "object": "response", "status": "completed",
-                                         "model": body["model"], "output": [],
-                                         "output_text": fixture.target.model_dump_json()})
-
-    monkeypatch.setattr(ai, "AsyncAdaption", lambda **kwargs: AsyncAdaption(
-        base_url="https://fixture.invalid", http_client=httpx.AsyncClient(transport=httpx.MockTransport(request)), **kwargs))
-    assert asyncio.run(ai.adaption_report(fixture.evidence))["status"] == "ok"

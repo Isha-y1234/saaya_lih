@@ -15,6 +15,11 @@ require(googleWebClientId.endsWith(".apps.googleusercontent.com")) {
     "Set GOOGLE_WEB_CLIENT_ID in local.properties to the Google Web OAuth client ID"
 }
 
+// Explicit debug opt-in, retained across Android Studio Run through ignored local.properties.
+// A command-line -PsaayaLocalBackend value takes precedence; release never consumes it.
+val localEmulatorBackend = (providers.gradleProperty("saayaLocalBackend").orNull
+    ?: localProperties.getProperty("SAAYA_LOCAL_BACKEND", "false")).trim() == "true"
+
 android {
     namespace = "com.project.saaya"
     compileSdk = 37
@@ -25,6 +30,7 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "1.0"
+        buildConfigField("boolean", "LOCAL_EMULATOR_BACKEND", "false")
         buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"$googleWebClientId\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -33,6 +39,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            buildConfigField("boolean", "LOCAL_EMULATOR_BACKEND", localEmulatorBackend.toString())
+            manifestPlaceholders["saayaDebugNetworkSecurityConfig"] = if (localEmulatorBackend)
+                "@xml/network_security_config_local" else "@xml/network_security_config_https"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

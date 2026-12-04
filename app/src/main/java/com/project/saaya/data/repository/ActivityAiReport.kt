@@ -16,71 +16,71 @@ internal fun activityCoordinates(latitude: Double?, longitude: Double?): String?
 
 internal object ActivityAiReport {
     fun content(item: ActivityItem): List<ReportParagraph> = buildList {
-        val job = requireNotNull(item.analysis)
+        val view = activityReportPresentation(item)
         fun heading(text: String) { add(ReportParagraph(true, text)) }
         fun line(text: String) { add(ReportParagraph(false, text)) }
-        heading("SAAYA Activity AI report")
-        line("Evidence: ${item.kind.replaceFirstChar { it.titlecase() }}\nCaptured: ${item.capturedAt}\nReference: ${item.id}")
+        heading("SAAYA · Incident documentation")
+        line("Evidence: ${if (item.attachments.isNullOrEmpty()) item.kind else "Combined evidence"} · Capture time (device-reported): ${item.capturedAt}\nReference: ${item.id}")
         activityCoordinates(item.latitude, item.longitude)?.let(::line)
-        heading("User description")
-        line(item.details.ifBlank { "No description provided." })
-        if (item.details.isNotBlank()) line("Text synthesis source: note")
-        heading("AI findings · unverified")
-        line("Capture time is device-reported. Sampled video frames can miss events. Frame offsets are requested sampling positions.")
-        job.reason?.let(::line)
-        job.report?.let { report ->
-            line("Interpretation provider: ${report.provider ?: "Cloudflare"}")
-            report.evidenceReferences.orEmpty().takeIf { it.isNotEmpty() }?.let {
-                line("Report references: ${it.joinToString()}")
-            }
-            listOf("Observations" to report.observations, "Interpretations" to report.interpretations,
-                "Uncertainties" to report.uncertainties).forEach { (label, values) ->
-                if (values.isNotEmpty()) {
-                    heading(label)
-                    values.forEach(::line)
-                }
-            }
-            report.groundedReport?.let { grounded ->
-                if (grounded.abstain) line("The report did not establish a safety event.")
-                if (grounded.claims.isNotEmpty()) heading("Claim sources")
-                grounded.claims.forEach { claim ->
-                    val offset = claim.offsetMs?.let { "$it ms" } ?: "offset unavailable"
-                    line("${claim.category} · ${claim.sourceId} · $offset\nSource quote: ${claim.quote}")
-                }
-            }
+        if (item.analysis?.report?.provider == "Adaption") line("Powered by Adaption AI")
+        else item.analysis?.report?.provider?.let { line("Analysis provider: $it") }
+        heading("Incident overview · AI-assisted reading")
+        line(view.overview)
+        heading("Timeline")
+        line("Offsets refer to each original recording. Entries without times preserve account order, not verified chronology.")
+        view.claims.forEachIndexed { index, claim ->
+            line("${index + 1}. ${claim.reportTime()} · ${claim.category} [${claim.sourceId}]\n${claim.text}")
         }
-        job.stages.withIndex().sortedBy { it.value.offsetMs }.forEach { (index, stage) ->
-            heading(if (stage.kind == "audio") "Whisper transcription" else "Vision frame")
-            line(listOfNotNull(stage.sourceTimestamp, stage.offsetMs?.let { "Source offset: $it ms" })
-                .ifEmpty { listOf("Source time unavailable") }.joinToString(" · "))
-            if (stage.status == "ok") line(String.format(Locale.US, "Text synthesis source: source-%02d", index + 1))
-            stage.reason?.let(::line)
-            stage.result?.let { result ->
-                result.observations.orEmpty().forEach(::line)
-                result.uncertainties.orEmpty().forEach { line("Uncertainty: $it") }
-                result.text?.let(::line)
-                result.timestampDisclosure?.let(::line)
-                result.words.orEmpty().chunked(12).forEach { words ->
-                    line(words.joinToString("  ") {
-                        String.format(Locale.US, "%s [%.2f–%.2f s]", it.word, it.start, it.end)
-                    })
-                }
-            }
+        heading("Key findings")
+        view.findings.forEach { line(it.text + " " + it.claimIndices.joinToString { i -> "[${i + 1}]" }) }
+        heading("Potential concerns · qualified interpretation")
+        if (view.concerns.isEmpty()) line("No specific concern can be reliably inferred from the validated extracts. This is not a safety assessment.")
+        view.concerns.forEach { line(it.text + " " + it.claimIndices.joinToString { i -> "[${i + 1}]" }) }
+        heading("Supporting evidence · validated extracts")
+        view.claims.forEachIndexed { index, claim ->
+            val source = item.analysis?.report?.sourceManifest?.firstOrNull { it.sourceId == claim.sourceId }
+            val origin = source?.let { "\nOriginal: ${it.kind} ${it.captureId} · Captured: ${it.capturedAt}" }.orEmpty()
+            line("[${index + 1}] ${claim.sourceId} · ${claim.category} · ${claim.reportTime()}$origin\n“${claim.quote}”")
         }
-        if (item.kind == "video" && job.stages.none { it.kind == "audio" && it.status == "ok" }) {
-            line("Video speech transcription was unavailable or omitted.")
+        heading("Uncertainties")
+        view.gaps.forEach(::line)
+        heading("Suggested documentation")
+        view.documentation.forEach(::line)
+        if (!item.attachments.isNullOrEmpty()) {
+            heading("Attached originals")
+            item.attachments.forEach { capture -> line("${capture.kind} · ${capture.requestId}\nCaptured (device-reported): ${capture.capturedAt}") }
+        }
+        heading("About this report")
+        line("AI-assisted documentation, not an independently verified legal finding. Source matching validates exact extracts, not the truth of a statement. No guilt, intent or risk score is determined.")
+        item.analysis?.report?.analysisMetadata?.let { meta ->
+            heading("Analysis details")
+            line("Hosted model: ${meta.hostedModelId} · Validation: ${meta.validationStatus}")
+            if (meta.retrievalUsed) line("Retrieval-assisted analysis · ${meta.retrievedExampleCount} examples. Training examples are guidance, not incident evidence.")
+            meta.latencyMs?.let { line("Inference latency: $it ms") }
+            if (meta.fallbackUsed) line("Retrieval fallback used; see retrieval status above.")
         }
     }
 
     fun write(item: ActivityItem, output: OutputStream) {
         val document = PdfDocument()
         var number = 0
-        fun page() = document.startPage(PdfDocument.PageInfo.Builder(595, 842, ++number).create())
+        fun page(): PdfDocument.Page {
+            val page = document.startPage(PdfDocument.PageInfo.Builder(595, 842, ++number).create())
+            val label = android.graphics.Paint().apply { color = Color.rgb(100, 108, 115); textSize = 9f }
+            page.canvas.drawText("SAAYA  /  PRIVATE INCIDENT DOCUMENTATION", 40f, 25f, label)
+            page.canvas.drawText("AI-assisted · Unverified     |     Page $number", 40f, 820f, label)
+            return page
+        }
         var current = page()
         var y = 44f
         val paint = TextPaint().apply { color = Color.rgb(28, 35, 45) }
         try {
             for (paragraph in content(item)) {
+                if (paragraph.title && y > 730f) {
+                    document.finishPage(current)
+                    current = page()
+                    y = 44f
+                }
                 paint.typeface = if (paragraph.title) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 paint.textSize = if (paragraph.title) 14f else 11f
                 val layout = StaticLayout.Builder.obtain(paragraph.text, 0, paragraph.text.length, paint, 515)

@@ -1,3 +1,12 @@
+# Current Adaption Activity synthesis
+
+See [the current integration and release report](../SAAYA_ADAPTION.md) for verified stack,
+dataset, live test results, exact commands and manual deployment steps. The active Android
+Activity text synthesis path now uses Adaption when enabled, preserving Cloudflare media
+extraction and the existing report contract. The incident job workflow documented below
+retains its existing Cloudflare behavior. Historical deployment gates below are not new
+approval requirements for this implementation.
+
 # Cloud-hosted incident analysis (review before deployment)
 
 No deployment or push has been performed. No original B2 objects or bucket settings are changed.

@@ -40,8 +40,18 @@ class LocalActivityJournalTest {
         val restored = decodeActivityJournal(gson.toJson(entry), gson)
         val text = ActivityAiReport.content(restored.item()).joinToString("\n") { it.text }
         assertTrue(text.contains("Adaption-trained SAAYA"))
-        assertTrue(text.contains("source-01 · 2400 ms"))
-        assertTrue(text.contains("Source quote: Synthetic statement"))
+        assertTrue(text.contains("source-01") && text.contains("Recording offset 2400 ms"))
+        assertTrue(text.contains("Synthetic statement"))
         assertTrue(text.contains("Time is approximate."))
     }
+    @Test fun combinedDraftRetainsEachAttachmentIdentityAndTime() {
+        val captures = listOf(ActivityCapture("photo-id", "photo", "2026-12-04T12:01:00Z", fileSize = 200),
+            ActivityCapture("audio-id", "audio", "2026-12-04T12:02:00Z", fileSize = 400))
+        val entry = ActivityEvidenceRepository.Entry(note, false, attachments = captures)
+        val restored = decodeActivityJournal(gson.toJson(entry), gson)
+        assertEquals(entry, restored)
+        assertEquals(captures, restored.item().attachments)
+        assertEquals(note.requestId, restored.item().id)
+    }
+
 }

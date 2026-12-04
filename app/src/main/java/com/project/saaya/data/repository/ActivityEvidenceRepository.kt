@@ -10,6 +10,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import android.util.Base64
 import retrofit2.HttpException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal fun activityExtension(kind: String): String = when (kind) {
     "photo" -> "jpg"
@@ -23,16 +25,18 @@ internal class ActivityEvidenceRepository(context: Context, owner: String, val a
     private val cache = File(context.cacheDir, "activity-view/$owner").apply { mkdirs() }
     private val gson = Gson()
     private val transfer = EvidenceTransfer()
+    private val draftMutex = Mutex()
 
     fun media(id: String, kind: String) = File(local, "$id.${activityExtension(kind)}")
     private fun journal(id: String) = AtomicFile(File(local, "$id.json"))
     private fun attempt(id: String) = File(local, "$id.upload")
     // Legacy journals used queued to distinguish saved evidence from an unfinished details dialog.
-    data class Entry(val capture: ActivityCapture, val queued: Boolean, val analysis: ActivityAnalysis? = null) {
+    data class Entry(val capture: ActivityCapture, val queued: Boolean, val analysis: ActivityAnalysis? = null,
+        val attachments: List<ActivityCapture>? = null) {
         fun item(): ActivityItem = capture.run {
             ActivityItem(requestId, requestId, kind, capturedAt, details, latitude, longitude, fileSize,
                 when (kind) { "photo" -> "image/jpeg"; "audio" -> "audio/wav"; "video" -> "video/mp4"; else -> null },
-                analysis)
+                analysis, attachments = attachments)
         }
     }
 
@@ -46,7 +50,42 @@ internal class ActivityEvidenceRepository(context: Context, owner: String, val a
     }
 
     suspend fun save(capture: ActivityCapture, queued: Boolean = false) = withContext(Dispatchers.IO) {
-        write(Entry(capture, queued, read(capture.requestId)?.analysis))
+        draftMutex.withLock {
+            val previous = read(capture.requestId)
+            write(previous?.copy(capture = capture, queued = queued) ?: Entry(capture, queued))
+        }
+    }
+
+    suspend fun saveComposer(capture: ActivityCapture) = withContext(Dispatchers.IO) {
+        draftMutex.withLock {
+            val previous = read(capture.requestId)
+            // Once analysis begins, retain its frozen input and source references.
+            val analysis = previous?.analysis
+            if (analysis == null || analysis.state == "PAUSED" && analysis.report == null)
+                write(previous?.copy(capture = capture) ?: Entry(capture, false))
+        }
+    }
+
+    suspend fun attach(rootId: String, capture: ActivityCapture) = withContext(Dispatchers.IO) {
+        draftMutex.withLock {
+            val entry = requireNotNull(read(rootId))
+            check(entry.analysis == null && entry.attachments.orEmpty().size < 4)
+            check(entry.attachments.orEmpty().none { it.requestId == capture.requestId })
+            write(entry.copy(attachments = entry.attachments.orEmpty() + capture))
+        }
+    }
+
+    suspend fun removeAttachment(rootId: String, capture: ActivityCapture) = withContext(Dispatchers.IO) {
+        draftMutex.withLock {
+            val entry = requireNotNull(read(rootId))
+            check(entry.analysis == null)
+            write(entry.copy(attachments = entry.attachments.orEmpty().filterNot { it.requestId == capture.requestId }))
+            media(capture.requestId, capture.kind).delete()
+        }
+    }
+
+    suspend fun publish(id: String) = withContext(Dispatchers.IO) {
+        draftMutex.withLock { write(requireNotNull(read(id)).copy(queued = true)) }
     }
 
     private fun write(entry: Entry) {
@@ -62,6 +101,7 @@ internal class ActivityEvidenceRepository(context: Context, owner: String, val a
     }
 
     suspend fun discard(capture: ActivityCapture) = withContext(Dispatchers.IO) {
+        read(capture.requestId)?.attachments.orEmpty().forEach { media(it.requestId, it.kind).delete() }
         journal(capture.requestId).delete()
         attempt(capture.requestId).delete()
         if (capture.kind != "note") media(capture.requestId, capture.kind).delete()
@@ -88,6 +128,10 @@ internal class ActivityEvidenceRepository(context: Context, owner: String, val a
 
     suspend fun analyze(item: ActivityItem, provider: String, progress: (String) -> Unit, updated: suspend (ActivityItem) -> Unit) {
         val entry = withContext(Dispatchers.IO) { read(item.requestId) } ?: importLegacy(item)
+        if (!entry.attachments.isNullOrEmpty()) {
+            analyzeCombined(entry, progress, updated)
+            return
+        }
         var job = entry.analysis?.takeUnless { it.state == "FAILED" }
             ?: ActivityAnalysis("READY", emptyList(), emptyList(), null, null)
         val reuseFindings = job.report != null
@@ -187,6 +231,98 @@ internal class ActivityEvidenceRepository(context: Context, owner: String, val a
         } finally {
             withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { directory.deleteRecursively() }
         }
+    }
+
+    private suspend fun analyzeCombined(entry: Entry, progress: (String) -> Unit, updated: suspend (ActivityItem) -> Unit) {
+        var job = entry.analysis ?: ActivityAnalysis("READY", emptyList(), emptyList(), null, null)
+        if (job.state == "UNCERTAIN") return
+        suspend fun checkpoint(state: String, reason: String? = null, report: ActivityReport? = job.report) {
+            job = job.copy(state = state, reason = reason, report = report)
+            val next = entry.copy(analysis = job)
+            withContext(Dispatchers.IO) { write(next) }
+            updated(next.item())
+        }
+        checkpoint("READY")
+        val directory = File(cache, "combined-${entry.capture.requestId}")
+        try {
+            val config = api.config()
+            check(config.synthesisProvider == "adaption")
+            for (plan in combinedEvidencePlan(entry.attachments.orEmpty(), config.audioEnabled)) {
+                val capture = plan.capture
+                val existing = job.stages.filter { it.captureId == capture.requestId }
+                if (existing.isNotEmpty() && existing.none { it.status in setOf("unavailable", "retry", "quota") }) continue
+                progress("Preparing ${capture.kind}…")
+                val stages = mutableListOf<ActivityStage>()
+                try {
+                    if (capture.kind == "audio" && !config.audioEnabled) error("Audio transcription is not enabled")
+                    val original = media(capture.requestId, capture.kind)
+                    val assets = withContext(Dispatchers.IO) {
+                        if (capture.kind == "audio") listOf(DerivedAsset(original, "audio", 0))
+                        else AnalysisPreprocessor().prepare(original, File(directory, capture.requestId), plan.frames, plan.audio)
+                    }
+                    for (asset in assets) {
+                        val prior = existing.firstOrNull { it.kind == asset.kind && it.offsetMs == asset.offsetMs }
+                        if (prior != null && prior.status !in setOf("unavailable", "retry", "quota")) { stages += prior; continue }
+                        progress("Reading ${capture.kind} evidence…")
+                        val encoded = withContext(Dispatchers.IO) { Base64.encodeToString(asset.file.readBytes(), Base64.NO_WRAP) }
+                        val result = try {
+                            api.analyzeLocal(LocalActivityTask(asset.kind, consent = true, media = encoded))
+                        } catch (_: java.io.IOException) {
+                            LocalActivityResult("uncertain", "The media request could not be confirmed. It will not be repeated automatically.", null)
+                        }
+                        stages += ActivityStage(asset.kind, result.status, result.reason, asset.offsetMs, null,
+                            result.result?.let { gson.fromJson(it, ActivityStageResult::class.java) }, capture.requestId)
+                        // Persist each completed call before moving on; never replay uncertain calls.
+                        job = job.copy(stages = job.stages.filterNot { it.captureId == capture.requestId } + stages)
+                        checkpoint("READY")
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (error: HttpException) {
+                    if (error.code() in setOf(401, 403)) throw error
+                    stages += ActivityStage(if (capture.kind == "audio") "audio" else "frame", "unavailable",
+                        "This attachment could not be processed. The original is saved.", null, null, null, capture.requestId)
+                } catch (_: Exception) {
+                    stages += ActivityStage(if (capture.kind == "audio") "audio" else "frame", "unavailable",
+                        "This attachment could not be processed. The original is saved.", null, null, null, capture.requestId)
+                }
+                job = job.copy(stages = job.stages.filterNot { it.captureId == capture.requestId } + stages)
+                checkpoint("READY")
+            }
+            if (entry.capture.details.isBlank() && job.stages.none { it.status == "ok" }) {
+                checkpoint("PAUSED", "Media processing is unavailable. Your attachments are saved. You can add a note, or retry when the service is available.")
+                return
+            }
+            // Same existing context/route/consent contract; source IDs follow this stable stage order.
+            val kind = if (entry.attachments.orEmpty().any { it.kind == "video" }) "video"
+                else if (entry.attachments.orEmpty().any { it.kind == "audio" }) "audio" else "photo"
+            fun context(limit: Int) = gson.toJson(mapOf("evidenceId" to entry.capture.requestId, "kind" to kind,
+                "capturedAt" to entry.capture.capturedAt, "userDescription" to entry.capture.details.take(limit),
+                "sources" to job.stages.map { stage -> mapOf("kind" to stage.kind, "offsetMs" to stage.offsetMs,
+                    "status" to stage.status, "transcript" to stage.result?.text?.take(minOf(800, limit)),
+                    "observations" to stage.result?.observations.orEmpty().take(3).map { it.take(minOf(180, limit)) }) }))
+            val payload = context(2000).takeIf { it.length <= 10000 } ?: context(110)
+            progress("Preparing your evidence report…")
+            val result = api.analyzeLocal(LocalActivityTask("report", true, context = payload,
+                synthesisProvider = "adaption", synthesisConsent = "adaption"))
+            val manifest = listOf(ActivitySourceReference("note", entry.capture.requestId, "note", entry.capture.capturedAt, null)) +
+                job.stages.mapIndexedNotNull { index, stage ->
+                    val capture = entry.attachments.orEmpty().firstOrNull { it.requestId == stage.captureId }
+                    capture?.let { ActivitySourceReference("source-%02d".format(index + 1), it.requestId, it.kind, it.capturedAt, stage.offsetMs) }
+                }
+            val partial = job.stages.any { it.status != "ok" } || entry.attachments.orEmpty().any { capture ->
+                capture.kind == "video" && job.stages.none { it.captureId == capture.requestId && it.kind == "audio" && it.status == "ok" }
+            }
+            val report = result.result?.takeIf { result.status == "ok" }?.let { gson.fromJson(it, ActivityReport::class.java) }
+                ?.let { it.copy(sourceManifest = manifest, uncertainties = it.uncertainties +
+                    if (partial) listOf("Some media coverage is unavailable. This report uses the note and available extracted sources only.") else emptyList()) }
+            checkpoint(if (result.status == "uncertain") "UNCERTAIN" else if (report == null) "PAUSED" else if (partial) "PARTIAL" else "COMPLETE",
+                if (partial && report != null) "Some attachments could not be fully analysed. Originals remain saved." else result.reason, report ?: job.report)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (error: HttpException) {
+            checkpoint("PAUSED", if (error.code() in setOf(401, 403)) "Sign in again to analyse this draft."
+                else "Analysis is unavailable. Your draft and attachments are saved; please retry.")
+        } catch (_: Exception) { checkpoint("PAUSED", "Analysis is unavailable. Your draft and attachments are saved; please retry.") }
+        finally { withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { directory.deleteRecursively() } }
     }
 
     private suspend fun importLegacy(item: ActivityItem): Entry {

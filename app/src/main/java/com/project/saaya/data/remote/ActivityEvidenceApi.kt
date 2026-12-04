@@ -28,7 +28,8 @@ data class ActivityItem(
     val mediaType: String?,
     val analysis: ActivityAnalysis?,
     val state: String? = null,
-    val uploadedAt: String? = null
+    val uploadedAt: String? = null,
+    val attachments: List<ActivityCapture>? = null
 )
 
 data class ActivityAnalysis(
@@ -46,7 +47,8 @@ data class ActivityStage(
     val reason: String?,
     val offsetMs: Long?,
     val sourceTimestamp: String?,
-    val result: ActivityStageResult?
+    val result: ActivityStageResult?,
+    val captureId: String? = null
 )
 data class ActivityStageResult(
     val observations: List<String>?,
@@ -59,13 +61,23 @@ data class ActivityWord(val word: String, val start: Double, val end: Double)
 data class ActivityGroundedClaim(val category: String, val text: String, val sourceId: String,
                                 val quote: String, val offsetMs: Long?)
 data class ActivityGroundedReport(val claims: List<ActivityGroundedClaim>, val abstain: Boolean)
+data class ActivityAnalysisMetadata(
+    val provider: String?, val inferenceStackId: String?, val hostedModelId: String?,
+    val datasetId: String?, val retrievalUsed: Boolean, val retrievedExampleCount: Int,
+    val similarityScores: List<Double>?, val latencyMs: Long?,
+    val validationStatus: String?, val fallbackUsed: Boolean
+)
+data class ActivitySourceReference(val sourceId: String, val captureId: String, val kind: String,
+    val capturedAt: String, val offsetMs: Long?)
 data class ActivityReport(
     val observations: List<String>,
     val interpretations: List<String>,
     val uncertainties: List<String>,
     val provider: String? = null,
     val evidenceReferences: List<String>? = null,
-    val groundedReport: ActivityGroundedReport? = null
+    val groundedReport: ActivityGroundedReport? = null,
+    val analysisMetadata: ActivityAnalysisMetadata? = null,
+    val sourceManifest: List<ActivitySourceReference>? = null
 )
 
 data class ActivityPage(val items: List<ActivityItem>, val nextBefore: String?)

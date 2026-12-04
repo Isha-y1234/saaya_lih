@@ -6,6 +6,7 @@ import com.project.saaya.ui.state.TrustedCircleViewModel
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import com.project.saaya.data.auth.SessionManager
+import com.project.saaya.BuildConfig
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -14,7 +15,8 @@ object TrustedCircleDependencies {
     private const val BASE_URL = "https://narikavach-backend.onrender.com/"
 
     fun createRetrofit(sessions: SessionManager): Retrofit = Retrofit.Builder()
-            .baseUrl(BASE_URL)
+            .baseUrl(if (BuildConfig.DEBUG && BuildConfig.LOCAL_EMULATOR_BACKEND)
+                "http://10.0.2.2:8000/" else BASE_URL)
             .client(OkHttpClient.Builder()
                 .addInterceptor(AuthInterceptor(sessions))
                 .callTimeout(90, TimeUnit.SECONDS)

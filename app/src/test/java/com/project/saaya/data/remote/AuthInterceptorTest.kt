@@ -21,10 +21,10 @@ class AuthInterceptorTest {
     }
     private val sessions = SessionManager(store)
 
-    private fun request(url: String, code: Int = 200, beforeResponse: () -> Unit = {}): Request {
+    private fun request(url: String, code: Int = 200, local: Boolean = false, beforeResponse: () -> Unit = {}): Request {
         var sent: Request? = null
         val client = OkHttpClient.Builder()
-            .addInterceptor(AuthInterceptor(sessions))
+            .addInterceptor(AuthInterceptor(sessions, localBackendEnabled = local))
             .addInterceptor { chain ->
                 sent = chain.request()
                 beforeResponse()
@@ -41,6 +41,23 @@ class AuthInterceptorTest {
         assertNull(request("https://narikavach-backend.onrender.com/users/google").header("Authorization"))
         assertNull(request("https://other.example/contacts").header("Authorization"))
         assertNull(request("http://narikavach-backend.onrender.com/contacts").header("Authorization"))
+    }
+
+    @Test fun localDebugAuthorizesOnlyExactEmulatorOrigin() {
+        sessions.activate(AuthSession("session-fixture", user, 200))
+        assertEquals("Bearer session-fixture", request("http://10.0.2.2:8000/activity/evidence/analysis-config", local = true).header("Authorization"))
+        for (url in listOf("http://10.0.2.2:8001/users/me", "https://10.0.2.2:8000/users/me",
+            "http://127.0.0.1:8000/users/me", "http://other.example:8000/users/me",
+            "https://narikavach-backend.onrender.com/users/me", "http://10.0.2.2:8000/users/google")) {
+            assertNull(request(url, local = true).header("Authorization"))
+        }
+        assertNull(request("http://10.0.2.2:8000/users/me").header("Authorization"))
+    }
+
+    @Test fun localUnauthorizedStillInvalidatesSession() {
+        sessions.activate(AuthSession("session-fixture", user, 200))
+        request("http://10.0.2.2:8000/users/me", 401, local = true)
+        assertNull(sessions.current)
     }
 
     @Test fun unauthenticatedRequestHasNoBearer() {
